@@ -545,6 +545,42 @@ def checkAndImportClass(moduleName, className):
         print(f"Unexpected error: {e}")
         return None
 
+def checkAndImportFunction(moduleName, functionName):
+    """
+    Checks if a function exists in a module, imports it if present, and verifies it's a function.
+    
+    Args:
+        moduleName (str): The name of the module (e.g., 'math').
+        functionName (str): The name of the function (e.g., 'sqrt').
+    
+    Returns:
+        The function if found and valid, else None.
+    """
+    try:
+        # Dynamically import the module
+        module = importlib.import_module(moduleName)
+        
+        # Check if the function exists in the module
+        if hasattr(module, functionName):
+            func = getattr(module, functionName)
+            
+            # Verify it's a callable function/method
+            if callable(func): 
+                print(f"Success: Function '{functionName}' found and imported from '{moduleName}'.")
+                return func
+            else:
+                print(f"Warning: '{functionName}' exists in '{moduleName}' but is not callable.")
+                return None
+        else:
+            print(f"Function '{functionName}' not found in module '{moduleName}'.")
+            return None
+    except ImportError:
+        print(f"Module '{moduleName}' not found or could not be imported.")
+        return None
+    except Exception as e:
+        print(f"Unexpected error: {e}")
+        return None
+
 def saveModel(data, location, backup = True, upload = {}):
     """
     Saves the provided data using pytorch's save function. For avoiding 
