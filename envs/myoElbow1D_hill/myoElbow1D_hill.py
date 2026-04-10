@@ -1,11 +1,30 @@
 from myosuite.envs.myo.myobase.pose_v0 import PoseEnvV0
 from myosuite.utils import gym
+import myosuite
 import os
+import re
+import tempfile
+from pathlib import Path
 from gymnasium import spaces
 import numpy as np
 
 register = gym.register
-currentDir = os.path.dirname(os.path.abspath(__file__))
+currentDir = Path(__file__).resolve().parent
+xmlTemplatePath = currentDir / 'assets' / 'myoElbow1D_hill.xml'
+
+
+def _resolved_model_path():
+    myo_sim_dir = Path(myosuite.__file__).resolve().parent / 'simhive' / 'myo_sim'
+    if not myo_sim_dir.exists():
+        raise FileNotFoundError(f"Could not locate myosuite assets at {myo_sim_dir}")
+
+    xml_text = xmlTemplatePath.read_text()
+    xml_text = re.sub(r'/[^"\n]*?/myosuite/simhive/myo_sim/?', f"{myo_sim_dir.as_posix()}/", xml_text)
+
+    resolved_xml_path = Path(tempfile.gettempdir()) / 'myoElbow1D_hill.resolved.xml'
+    resolved_xml_path.write_text(xml_text)
+    return str(resolved_xml_path)
+
 
 # Register the env
 print("Registering custom env to gymnasium:> myoElbow1D_hill")
@@ -25,7 +44,7 @@ def registerEnv(**kwargs):
             entry_point = __name__ + ':myoElbow1D_hill', # where to find the new Environment Class  ,
             max_episode_steps=100,
             kwargs={
-                "model_path": os.path.join(currentDir, 'assets/myoElbow1D_hill.xml'), # where the xml file of the environment is located
+                "model_path": _resolved_model_path(), # where the xml file of the environment is located
                 "target_jnt_range": {
                     "r_elbow_flex": (kwargs["target"], kwargs["target"]),
                 },# this is used in the setup to define the goal e.g. random position of the team between 0.1 and 0.2 in the x coordinates
