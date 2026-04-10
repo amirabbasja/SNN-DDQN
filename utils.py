@@ -1151,4 +1151,4 @@ def checkWinCondition(envName, **kwargs) -> bool:
         else:
             raise ValueError("lastEpisodeReward is required to check win condition for LunarLander-v3")
     else:
-        raise ValueError(f"Win condition check not implemented for environment: {envName}")
+        raise ValueError(f"Win condition check not implemented for environment: {envName}, alternatively, you can add a 'isWon' key in the info dictionary returned by the environment and check that in the training loop to determine if the episode is won or not.")

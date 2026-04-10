@@ -62,21 +62,44 @@ else:
 
 # Make the environment
 _customEnvironment = False
-if args.env in ["LunarLander-v3"]:
+if args.env in ["LunarLander-v3", "myoElbow1D_hill"]:
     try:
         envName = args.env
-        env = gym.make(args.env)
+        
+        # If a custom gymnasium env, register it
+        if not envName in gym.envs.registry:
+            registerFcn = checkAndImportFunction(f"envs.{args.env}.{args.env}", "registerEnv")
+            registerFcn(**args.env_options)
+        
+        env = gym.make(envName, **args.env_options)
         state, info = env.reset() # Get a sample state of the environment 
-        stateSize = env.observation_space.shape # Number of variables to define current step 
-        nActions = env.action_space.n # Number of actions 
-        actionSpace = np.arange(nActions).tolist() 
-    except:
-        raise ValueError(f"Error when making the environment {args.env}")
+        
+        # Observation space details
+        if hasattr(env, "observation_space") and hasattr(env.observation_space, "shape"):
+            stateSize = env.observation_space.shape # Number of variables to define current step 
+        else:
+            if hasattr(env, "nObservationSpace"):
+                stateSize = env.nObservationSpace
+            else:
+                raise Exception("Custom gym environment should have a nObservationSpace property")
+        
+        # Action space details
+        if hasattr(env, "action_space") and hasattr(env.action_space, "n"):
+            nActions = env.action_space.n # Number of variables to define current step 
+            actionSpace = np.arange(nActions).tolist() 
+        else:
+            if hasattr(env, "nActions"):
+                nActions = env.nActions
+                actionSpace = np.arange(nActions).tolist() 
+            else:
+                raise Exception("Custom gym environment should have a nActions property")
+    except Exception as ex:
+        raise ValueError(f"Error when making the environment {args.env} | {ex}")
 else:
     # Custom environment - Look for environment class in ./envs/<name>/<name>.py:<name>
-    # where <name> is the name of the custom environemnt
+    # where <name> is the name of the custom environment
     if not os.path.isfile(f"./envs/{args.env}/{args.env}.py"):
-        raise Exception(f"Custom environemnt {args.env} not found in /envs/{args.env}/{args.env}.py")
+        raise Exception(f"Custom environment {args.env} not found in /envs/{args.env}/{args.env}.py")
     
     # Import the environment class
     envClass = checkAndImportClass(f"envs.{args.env}.{args.env}", args.env)
@@ -84,7 +107,12 @@ else:
         raise ValueError(f"Error when importing the custom environment class {args.env}")
     try:
         envName = args.env
-        env = envClass(**args.env_options)
+        env = envClass(**args.env_options,)
+        
+        # If environment has a make() function to build the environment, make it
+        if "make" in dir(env):
+            env = env.make()
+        
         state, info = env.reset() # Get a sample state of the environment 
         stateSize = env.nObservationSpace # Number of variables to define current step 
         nActions = env.nActionSpace # Number of actions 

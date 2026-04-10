@@ -301,7 +301,6 @@ class PPO:
                 
                 # Collect observations
                 batchObs.append(obs)
-                
                 action, logProb, networkInfo = self.getActions(obs)
                 
                 if self.debugMode:

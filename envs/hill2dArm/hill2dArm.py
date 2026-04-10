@@ -68,13 +68,13 @@ class hill2dArm(gym.Env):
         # Define the target offset
         self.targetOffset = targetOffset
 
-        # Environemnt params
+        # Environment params
         self.envParams = envParams
 
         # The action space: 
         # 1) biceps activation, 
         # 2) triceps activation; 
-        # both are between 0 and 1 and independent of eachother
+        # both are between 0 and 1 and independent of each other
         self.action_space = spaces.Box(low = 0.0, high = 1.0, shape = (5,), dtype = np.float32)
         self.nActionSpace = 5
         
@@ -136,8 +136,8 @@ class hill2dArm(gym.Env):
         self.bicepsActivation = 0
         self.tricepsActivation = 0
 
-# PART 03- Gymnasium environmert (reward definitions) ======================================================
-# ==========================================================================================================
+        # PART 03- Gymnasium environmert (reward definitions) ======================================================
+        # ==========================================================================================================
         self.weights = rewardWeights
         
         # Last episode potential
@@ -376,8 +376,8 @@ class hill2dArm(gym.Env):
 
         return __distreward + __velReward
 
-# PART 04- Gymnasium environmert (reset) ===================================================================
-# ==========================================================================================================
+    # PART 04- Gymnasium environmert (reset) ===================================================================
+    # ==========================================================================================================
     def reset(self, initState = None, seed = None, options = None):
         super().reset(seed=seed)
         rng = np.random.default_rng(seed=seed)
@@ -447,8 +447,8 @@ class hill2dArm(gym.Env):
         
         return np.array([self.state[0]-self.target, self.state[1]-self.targetVelocity]), {}
 
-# PART 04- Gymnasium environmert (step) ====================================================================
-# ==========================================================================================================
+    # PART 04- Gymnasium environmert (step) ====================================================================
+    # ==========================================================================================================
     def step(self, action):
         """
         Takes a step and solve the differential equation. The step duration
@@ -763,7 +763,6 @@ class hill2dArm(gym.Env):
         anim = FuncAnimation(fig, animate, frames=len(time), interval=100, blit=True, repeat=True)
         plt.tight_layout()
         return anim
-
 
     def createArmAnimation(self, time, theta_results, omega_results, target, save_filename=None, theta_reward=None, omega_reward=None, data_df=None):
         """
