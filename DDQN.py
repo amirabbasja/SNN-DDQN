@@ -412,7 +412,7 @@ class DDQN():
             self.state, self.info = self.env.reset(seed = initialSeed)
             points = 0
             episodeActions  = []
-            initialConditioin = np.copy(self.state)
+            initialObservation = np.copy(self.state)
 
             tempTime = time.time()
 
@@ -486,7 +486,8 @@ class DDQN():
             self.lstHistory.append({
                 "episode": episode,
                 "seed": initialSeed,
-                "initialcondition": initialConditioin,
+                "initialcondition": initialObservation, # Kept for backward compatibility
+                "initialObservation": initialObservation,
                 "points": points,
                 "timesteps": t,
                 "duration": time.time() - tempTime,
@@ -510,7 +511,8 @@ class DDQN():
             if self.debugMode:
                 self.lstActions.append({
                     "episode": episode,
-                    "initialcondition": initialConditioin,
+                    "initialcondition": initialObservation, # Kept for backward compatibility
+                    "initialObservation": initialObservation,
                     "seed": initialSeed,
                     "actions": episodeActions  # list of ints
                 })

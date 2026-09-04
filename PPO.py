@@ -284,7 +284,7 @@ class PPO:
             if self.normalizeObservations:
                 obs = self.normalizer.normalize(obs, update = True)
 
-            initialCondition = np.copy(obs)
+            initialObservation = np.copy(obs)
             
             # Debug info
             if self.debugMode:
@@ -334,7 +334,8 @@ class PPO:
             self.lstHistory.append({
                 "episode": episodeNumber,
                 "seed": randomSeed,
-                "initialcondition": initialCondition,
+                "initialcondition": initialObservation, # Kept for backward compatibility
+                "initialObservation": initialObservation,
                 "points": sum(episodeRewards),
                 "timesteps": t - startTimestep,
                 "duration": time.time() - startTimestamp,
@@ -358,7 +359,8 @@ class PPO:
             if self.debugMode:
                 self.lstActions.append({
                     "episode": episodeNumber,
-                    "initialcondition": initialCondition,
+                    "initialcondition": initialObservation,  # Kept for backward compatibility
+                    "initialObservation": initialObservation,
                     "seed": randomSeed,
                     "actions": episodeActions  # list of ints
                 })

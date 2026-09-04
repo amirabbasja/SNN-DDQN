@@ -12,8 +12,14 @@ register = gym.register
 currentDir = Path(__file__).resolve().parent
 xmlTemplatePath = currentDir / 'assets' / 'myoElbow1D_hill.xml'
 
-
 def _resolved_model_path():
+    """
+    Added to update the hardcoded myosuite install location in thew xml file 
+    with the correct installation location of myosuite. We added this so the
+    environment could be used on any machine with any package installation
+    location
+    """
+
     myo_sim_dir = Path(myosuite.__file__).resolve().parent / 'simhive' / 'myo_sim'
     if not myo_sim_dir.exists():
         raise FileNotFoundError(f"Could not locate myosuite assets at {myo_sim_dir}")
@@ -79,7 +85,7 @@ class myoElbow1D_hill(PoseEnvV0):
             raise ValueError("activeTendons must be specified in kwargs")
 
         # Define maximum acceptable theta range
-        self.thetaRange = self.sim.model.jnt_range[0]
+        self.thetaRange = self.unwrapped.sim.model.jnt_range[0] # self.sim
         self.thetaMin = self.thetaRange[0]
         self.thetaMax = self.thetaRange[1]
 
@@ -182,15 +188,79 @@ class myoElbow1D_hill(PoseEnvV0):
             np.ndarray: The relative observation array of the environment, expected to be of shape (2,)
         """
         self.state = np.asarray(obs[0:2], dtype=np.float32)
-        return np.asarray(self.state - self.targetArray, dtype=np.float32)
+        return np.asarray(self.targetArray - self.state, dtype=np.float32)
 
-    def reset(self, *args, **kwargs):
+    def reset(self, initState = None, seed = None, options = None):
+        obs, info = super().reset()
+        rng = np.random.default_rng(seed=seed)
+
+        if initState is not None:
+            # Use a pre-defined starting point.
+            # Should have the same dimensions as self.observation_space
+            self.state = initState
+        else:
+            # Reset to a random state
+            # self.state = np.array([rng.uniform(0, self.envParams["thetaMax"]), rng.uniform(-self.envParams["omegaMax"], self.envParams["omegaMax"])], dtype=np.float32)
+
+            # If arm is already ina suitable range, make a new random state
+            self.state = np.array([rng.uniform(0, self.thetaMax), 0], dtype=np.float32)
+            while self.__checkInRange(self.state[0], self.state[1]):
+                self.state = np.array([rng.uniform(0, self.thetaMax), 0], dtype=np.float32)
+
+        self.sim.data.qpos[:] = self.state[0] 
+        self.sim.data.qvel[:] = self.state[1]
+    
+        # Restart the step number
         self._stepNum = 0
         self._stepsInRange = 0
+        self._episode_reward = 0
+        self.envSave = None
+
+        # Restart muscle params
+        self.bicepsActivation = 0
+        self.tricepsActivation = 0
+
+        # Restart the shaping reward
+        self.prevShapingReward = 0
+
+        # DEBUG params
+        self.accumulatedRewards = {
+            "accumulatedDistanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
+            "accumulatedVelocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "accumulatedShapingReward": 0,
+            "accumulatedStep": 0,
+            "accumulatedInRangeReward": 0,
+            "accumulatedInRangeReward_theta": 0,
+            "accumulatedInRangeReward_thetaDot": 0,
+            "accumulatedTerminationReward_success": 0,
+            "accumulatedTerminationReward_failure": 0,
+            "accumulatedRelativeShapingReward": 0,
+            "accumulatedTruncationReward": 0,
+            "accumulatedRewardSum": 0
+        }
+        self.stepWiseParams = {
+            "distanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
+            "velocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "shapingReward": 0,
+            "inRangeReward": 0,
+            "inRangeReward_theta": 0,
+            "inRangeReward_thetaDot": 0,
+            "terminationReward_success": 0,
+            "terminationReward_failure": 0,
+            "relativeShapingReward": 0,
+            "truncationReward": 0,
+            "rewardSum": 0,
+            "100WinRatio": 0,
+            "overallWinRatio": 0,
+            "stepNumber": 0
+        }
+        self.action_history = [0 for i in range(5)]  # DEBUG
+
+        # DEBUG
+        if 200 < len(self.episodeEndHistory): 
+            self.episodeEndHistory.pop(0)
         
-        
-        obs, info = super().reset(*args, **kwargs)
-        return self._relative_observation(obs), info
+        return np.array([self.target-self.state[0], self.targetVelocity-self.state[1]]), {}
 
     def step(self, action):
         """
@@ -285,6 +355,18 @@ class myoElbow1D_hill(PoseEnvV0):
         __velReward = self.__velocityReward(self.state[1]) * self.weights["velocity"]
 
         return __distReward + __velReward
+
+    def __checkInRange(self, theta, thetaDot):
+        """
+        Checks to see weather the agent is in the suitable range
+        """
+        # Check numpy closeness as well to avoid rounding errors
+        cond1 = (self.suitableThetaRange[0] <= theta <= self.suitableThetaRange[1]) or np.isclose(self.suitableThetaRange[0], theta) or np.isclose(self.suitableThetaRange[1], thetaDot)
+        cond2 = (self.suitableOmegaRange[0] <= thetaDot <= self.suitableOmegaRange[1]) or np.isclose(self.suitableOmegaRange[0], thetaDot) or np.isclose(self.suitableOmegaRange[1], thetaDot)
+        
+        if(cond1 and cond2):
+            return True
+        return False
 
     def __calcRewards(self):
         # Calculate rewards

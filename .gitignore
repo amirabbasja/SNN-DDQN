@@ -8,3 +8,5 @@ conf.json
 runs_data/*
 studios.json
 node_modules
+dump/*
+dump
