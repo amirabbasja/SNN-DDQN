@@ -1,17 +1,14 @@
 
 import os
-os.environ["MUJOCO_GL"] = "egl"        # use GPU headless (preferred if NVIDIA GPU available)
+os.environ["MUJOCO_GL"] = "egl"          # use GPU headless (preferred if NVIDIA GPU available)
 os.environ["PYOPENGL_PLATFORM"] = "egl"  # keeps PyOpenGL in sync
 
-import pickle
 from zipfile import Path
 from myosuite.utils import gym
-import  time, os
+import time, os, pickle, torch, imageio
 import numpy as np
 import pandas as pd
 from PIL import Image
-import torch
-import imageio
 import matplotlib.pyplot as plt
 from myoElbow1D_hill import myoElbow1D_hill, registerEnv
 
@@ -42,7 +39,7 @@ epNumber = 2   # The number of the episode
 
 runData = loaded_data[epNumber]
 extendedRunData = mainFile["train_history"][epNumber]
-print(runData)
+print("Run Data:", runData)
 print("Episode:", extendedRunData["episode"])
 print("Won:", extendedRunData["isWon"])
 print("State:", extendedRunData["state"])
@@ -72,10 +69,9 @@ kwargs = {
 registerEnv(**kwargs)
 env = gym.make('myoElbow1D_hill', **kwargs)
 env.reset(seed=runData["seed"])
-print(env.reset(seed=runData["seed"]))
-print(env.unwrapped.state)
-print(env.unwrapped.get_obs_dict(env.unwrapped.sim))
-# exit()
+print("Seed:", env.reset(seed=runData["seed"]))
+print("State:", env.unwrapped.state)
+print("Observations:", env.unwrapped.get_obs_dict(env.unwrapped.sim))
 
 sim = env.unwrapped.sim
 
