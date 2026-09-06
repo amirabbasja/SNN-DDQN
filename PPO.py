@@ -462,7 +462,7 @@ class PPO:
                 break
 
         
-        batchObs = torch.tensor(batchObs, dtype=torch.float32)
+        batchObs = torch.from_numpy(np.asarray(batchObs, dtype=np.float32))
         # Use torch.long for Categorical distribution actions | torch.float32 for MultivariateNormal distribution actions
         # Robustly convert actions to a 1D int64 tensor to avoid 'len() of unsized object'
         actions_array = np.asarray(batchActions)

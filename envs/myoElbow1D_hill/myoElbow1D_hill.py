@@ -117,11 +117,11 @@ class myoElbow1D_hill(PoseEnvV0):
         
         self.targetArray = np.array([self.target, self.targetVelocity], dtype=np.float32)
         self.observation_space = spaces.Box(
-            low=np.full((2,), -np.inf, dtype=np.float32),
-            high=np.full((2,), np.inf, dtype=np.float32),
+            low=np.array([-np.inf, -np.inf] + [0.0] * self.nActiveTendons, dtype=np.float32),
+            high=np.array([np.inf, np.inf] + [1.0] * self.nActiveTendons, dtype=np.float32),
             dtype=np.float32,
         )
-        self.nObservationSpace = (2,)
+        self.nObservationSpace = self.observation_space.shape
         
         # Set target in range steps - default is 10 steps
         self.targetStepsInRange = 10
@@ -141,7 +141,7 @@ class myoElbow1D_hill(PoseEnvV0):
         self.weights = kwargs["rewardWeights"]                                                  # Dictionary of reward weights
         self.episodeEndHistory = []                                                             # To store the history of episode ends (success or failure) for calculating win ratio
         self.activationStep = kwargs["activationStep"]                                          # The amount if increment when changing activation
-        self.allTendonActivations = np.zeros((self.nActiveTendons,))                            # The activation of each tendon
+        self.allTendonActivations = np.zeros((self.nAllTendons,), dtype=np.float32)              # Stored activation commands in model actuator order
         
         self.accumulatedRewards = {                                                             # DEBUG - To store the accumulated rewards for debugging and analysis
             "accumulatedDistanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
@@ -179,16 +179,20 @@ class myoElbow1D_hill(PoseEnvV0):
         
     def _relative_observation(self, obs):
         """
-        Gets the difference of current state with the target state
+        Builds the policy observation from state errors and stored activation commands.
 
         Args:
-            obs (np.ndarray): The observation array of the environment, expected to be of shape (6,)
+            obs (np.ndarray): State or parent observation, starting with angle and velocity.
 
         Returns:
-            np.ndarray: The relative observation array of the environment, expected to be of shape (2,)
+            np.ndarray: Float32 array of shape (2 + nActiveTendons,): angle error,
+                velocity error, then activations in the configured activeTendons order.
         """
         self.state = np.asarray(obs[0:2], dtype=np.float32)
-        return np.asarray(self.targetArray - self.state, dtype=np.float32)
+        return np.concatenate((
+            self.targetArray - self.state,
+            self.allTendonActivations[self.activeTendonIDXs],
+        )).astype(np.float32)
 
     def reset(self, initState = None, seed = None, options = None):
         obs, info = super().reset()
@@ -196,7 +200,7 @@ class myoElbow1D_hill(PoseEnvV0):
 
         if initState is not None:
             # Use a pre-defined starting point.
-            # Should have the same dimensions as self.observation_space
+            # Physical state is [angle, velocity]; activations are reset separately.
             self.state = initState
         else:
             # Reset to a random state
@@ -219,6 +223,7 @@ class myoElbow1D_hill(PoseEnvV0):
         # Restart muscle params
         self.bicepsActivation = 0
         self.tricepsActivation = 0
+        self.allTendonActivations.fill(0)
 
         # Restart the shaping reward
         self.prevShapingReward = 0
@@ -260,7 +265,7 @@ class myoElbow1D_hill(PoseEnvV0):
         if 200 < len(self.episodeEndHistory): 
             self.episodeEndHistory.pop(0)
         
-        return np.array([self.target-self.state[0], self.targetVelocity-self.state[1]]), {}
+        return self._relative_observation(self.state), {}
 
     def step(self, action):
         """
@@ -283,22 +288,22 @@ class myoElbow1D_hill(PoseEnvV0):
         [elbowPosition, elbowVelocity, positionError, muscleActivations]
         
         The returned obs array is as follows:
-        [distanceError, velocityError]
+        [distanceError, velocityError, activeTendonActivations...]
         """
         if self.initialized:
-            _action = np.zeros(self.nAllTendons)
             if action == 0:
-                _action[self.activeTendonIDXs[0]] = np.clip(_action[self.activeTendonIDXs[0]] + self.activationStep, 0, 1)
+                self.allTendonActivations[self.activeTendonIDXs[0]] = self.allTendonActivations[self.activeTendonIDXs[0]] + self.activationStep
             elif action == 1:
-                _action[self.activeTendonIDXs[0]] = np.clip(_action[self.activeTendonIDXs[0]] - self.activationStep, 0, 1)
+                self.allTendonActivations[self.activeTendonIDXs[0]] = self.allTendonActivations[self.activeTendonIDXs[0]] - self.activationStep
             elif action == 2:
-                _action[self.activeTendonIDXs[1]] = np.clip(_action[self.activeTendonIDXs[1]] + self.activationStep, 0, 1)
+                self.allTendonActivations[self.activeTendonIDXs[1]] = self.allTendonActivations[self.activeTendonIDXs[1]] + self.activationStep
             elif action == 3:
-                _action[self.activeTendonIDXs[1]] = np.clip(_action[self.activeTendonIDXs[1]] - self.activationStep, 0, 1)
+                self.allTendonActivations[self.activeTendonIDXs[1]] = self.allTendonActivations[self.activeTendonIDXs[1]] - self.activationStep
             elif action == 4:
                 pass # Do nothing
             
-            _action[self.activeTendonIDXs] = action
+            np.clip(self.allTendonActivations, 0, 1, out=self.allTendonActivations)
+            _action = self.allTendonActivations.copy()
             
             obs, reward, terminated, truncated, _ = super().step(_action)
             self._stepNum += 1
