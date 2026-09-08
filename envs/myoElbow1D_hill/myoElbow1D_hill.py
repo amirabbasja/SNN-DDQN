@@ -137,15 +137,15 @@ class myoElbow1D_hill(PoseEnvV0):
         self.state = np.array([0, 0], dtype=np.float32)                                         # To store the current state of the environment (theta, thetaDot)
         self.maxStepNumber = kwargs["maxStepNumber"] if "maxStepNumber" in kwargs else 1000     # Maximum step number in an episode, after which the episode will be truncated
         self._stepNum = 0                                                                       # To store the current step number in the episode
-        self.prevShapingReward = 0                                                              # To store the shaping reward of the previous step
         self.weights = kwargs["rewardWeights"]                                                  # Dictionary of reward weights
+        self.prevShapingReward = self.__shapingReward()                                         # Unscaled shaping potential of the previous state
         self.episodeEndHistory = []                                                             # To store the history of episode ends (success or failure) for calculating win ratio
         self.activationStep = kwargs["activationStep"]                                          # The amount if increment when changing activation
         self.allTendonActivations = np.zeros((self.nAllTendons,), dtype=np.float32)              # Stored activation commands in model actuator order
         
         self.accumulatedRewards = {                                                             # DEBUG - To store the accumulated rewards for debugging and analysis
-            "accumulatedDistanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
-            "accumulatedVelocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "accumulatedDistanceReward": self.__distanceReward(self.target - self.state[0]) * self.weights["distance"],
+            "accumulatedVelocityReward": self.__velocityReward(self.targetVelocity - self.state[1]) * self.weights["velocity"],
             "accumulatedShapingReward": 0,
             "accumulatedStep": 0,
             "accumulatedInRangeReward": 0,
@@ -158,8 +158,8 @@ class myoElbow1D_hill(PoseEnvV0):
             "accumulatedRewardSum": 0
         }
         self.stepWiseParams = {                                                                 # DEBUG - To store the step-wise reward components for debugging and analysis
-            "distanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
-            "velocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "distanceReward": self.__distanceReward(self.target - self.state[0]) * self.weights["distance"],
+            "velocityReward": self.__velocityReward(self.targetVelocity - self.state[1]) * self.weights["velocity"],
             "shapingReward": 0,
             "inRangeReward": 0,
             "inRangeReward_theta": 0,
@@ -201,7 +201,7 @@ class myoElbow1D_hill(PoseEnvV0):
         if initState is not None:
             # Use a pre-defined starting point.
             # Physical state is [angle, velocity]; activations are reset separately.
-            self.state = initState
+            self.state = np.asarray(initState, dtype=np.float32)
         else:
             # Reset to a random state
             # self.state = np.array([rng.uniform(0, self.envParams["thetaMax"]), rng.uniform(-self.envParams["omegaMax"], self.envParams["omegaMax"])], dtype=np.float32)
@@ -225,13 +225,13 @@ class myoElbow1D_hill(PoseEnvV0):
         self.tricepsActivation = 0
         self.allTendonActivations.fill(0)
 
-        # Restart the shaping reward
-        self.prevShapingReward = 0
+        # Start from the initial state's potential so no movement earns no shaping reward.
+        self.prevShapingReward = self.__shapingReward()
 
         # DEBUG params
         self.accumulatedRewards = {
-            "accumulatedDistanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
-            "accumulatedVelocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "accumulatedDistanceReward": self.__distanceReward(self.target - self.state[0]) * self.weights["distance"],
+            "accumulatedVelocityReward": self.__velocityReward(self.targetVelocity - self.state[1]) * self.weights["velocity"],
             "accumulatedShapingReward": 0,
             "accumulatedStep": 0,
             "accumulatedInRangeReward": 0,
@@ -244,8 +244,8 @@ class myoElbow1D_hill(PoseEnvV0):
             "accumulatedRewardSum": 0
         }
         self.stepWiseParams = {
-            "distanceReward": self.__distanceReward(self.state[0]) * self.weights["distance"],
-            "velocityReward": self.__velocityReward(self.state[1]) * self.weights["velocity"],
+            "distanceReward": self.__distanceReward(self.target - self.state[0]) * self.weights["distance"],
+            "velocityReward": self.__velocityReward(self.targetVelocity - self.state[1]) * self.weights["velocity"],
             "shapingReward": 0,
             "inRangeReward": 0,
             "inRangeReward_theta": 0,
@@ -356,8 +356,8 @@ class myoElbow1D_hill(PoseEnvV0):
         this number will be zero at best (When reached the target state)
         """
         # Both are negative numbers
-        __distReward = self.__distanceReward(self.state[0]) * self.weights["distance"]
-        __velReward = self.__velocityReward(self.state[1]) * self.weights["velocity"]
+        __distReward = self.__distanceReward(self.target - self.state[0]) * self.weights["distance"]
+        __velReward = self.__velocityReward(self.targetVelocity - self.state[1]) * self.weights["velocity"]
 
         return __distReward + __velReward
 
@@ -375,8 +375,8 @@ class myoElbow1D_hill(PoseEnvV0):
 
     def __calcRewards(self):
         # Calculate rewards
-        __distReward = self.__distanceReward(self.state[0])
-        __velReward = self.__velocityReward(self.state[1])
+        __distReward = self.__distanceReward(self.target - self.state[0])
+        __velReward = self.__velocityReward(self.targetVelocity - self.state[1])
         __stepReward = 1
         __inRangeReward = 0
         __inRangeThetaReward = 0
@@ -443,7 +443,7 @@ class myoElbow1D_hill(PoseEnvV0):
         __truncationReward = self.weights["truncation"] * __truncationReward
 
         # Subtract the reward of previous step to avoid rewarding the same progress multiple times
-        __relativeShapingReward = self.__shapingReward() * self.weights["shaping"] - self.prevShapingReward 
+        __relativeShapingReward = (self.__shapingReward() - self.prevShapingReward) * self.weights["shaping"]
         reward = __relativeShapingReward + __stepReward + __inRangeReward + __inRangeThetaReward + __inRangeThetaDotReward + __successReward + __failureReward + __truncationReward
 
         # Update the shaping reward

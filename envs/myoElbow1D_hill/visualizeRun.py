@@ -1,216 +1,247 @@
+"""Replay a saved episode with automatic headed/headless rendering.
 
+Examples:
+    python envs/myoElbow1D_hill/visualizeRun.py
+    python envs/myoElbow1D_hill/visualizeRun.py --headless
+    python envs/myoElbow1D_hill/visualizeRun.py --headless --backend osmesa
+
+Headless Linux rendering requires working EGL drivers or Mesa's OSMesa library.
+"""
+
+import argparse
+from contextlib import ExitStack
 import os
-os.environ["MUJOCO_GL"] = "egl"          # use GPU headless (preferred if NVIDIA GPU available)
-os.environ["PYOPENGL_PLATFORM"] = "egl"  # keeps PyOpenGL in sync
-
-from zipfile import Path
-from myosuite.utils import gym
-import time, os, pickle, torch, imageio
-import numpy as np
-import pandas as pd
-from PIL import Image
-import matplotlib.pyplot as plt
-from myoElbow1D_hill import myoElbow1D_hill, registerEnv
+from pathlib import Path
+import pickle
+import subprocess
+import sys
 
 
-
-# Make a directory for saving the images
-script_location = os.path.dirname(os.path.abspath(__file__))
-saveLocation = os.path.join(script_location,"dump")
-if not os.path.exists(saveLocation):
-    os.mkdir(saveLocation)
-
-
-runNumber = 1
-file_path = f'runs_data/{runNumber}/actions.pkl'
-mainFilePath = f"/home/abbas/Desktop/Codes/SNN-DDQN/runs_data/{runNumber}/SNN_PPO_0.003_0.2_10_0.99_1_maxSeed_10000.pth"
-
-# Open the file in binary read mode ('rb') 
-with open(file_path, 'rb') as file:
-    # Load the data from the file
-    loaded_data = pickle.load(file)
-
-with open(mainFilePath, 'rb') as file:
-    # Load the data from the file
-    mainFile = torch.load(file, weights_only=False)
-
-epNumber = 2   # The number of the episode
+def probe_python(code, environ):
+    """Probe native graphics in a child process: GLFW can terminate Python."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=environ,
+            capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "graphics initialization timed out"
+    return result.returncode == 0, result.stderr.strip()
 
 
-runData = loaded_data[epNumber]
-extendedRunData = mainFile["train_history"][epNumber]
-print("Run Data:", runData)
-print("Episode:", extendedRunData["episode"])
-print("Won:", extendedRunData["isWon"])
-print("State:", extendedRunData["state"])
-print("Timesteps:", extendedRunData["timesteps"])
-print("Points:", extendedRunData["points"])
-
-kwargs = {
-    "target": 1.74533,
-    "suitableThetaRange": [1.6580635, 1.8325965],
-    "suitableOmegaRange": [-0.01, 0.01],
-    "activeTendons": ["BRA", "TRIlat"],
-    "rewardWeights": {
-        "shaping": 1,
-        "distance": -0.1,
-        "velocity": -0.1,
-        "step": -0.1,
-        "inRange": 1,
-        "inRangeTheta": 1,
-        "inRangeThetaDot": 0,
-        "termination_success": 50,
-        "termination_failure": 10,
-        "truncation": 0
-    },
-    "activationStep": 0.01
-}
-
-registerEnv(**kwargs)
-env = gym.make('myoElbow1D_hill', **kwargs)
-env.reset(seed=runData["seed"])
-print("Seed:", env.reset(seed=runData["seed"]))
-print("State:", env.unwrapped.state)
-print("Observations:", env.unwrapped.get_obs_dict(env.unwrapped.sim))
-
-sim = env.unwrapped.sim
-
-if env.unwrapped.state[0]:
-    sim.data.qpos[:] = env.unwrapped.state[0]
-if env.unwrapped.state[1]: 
-    sim.data.qvel[:] = env.unwrapped.state[1]
-
-if env.unwrapped.state[0] or env.unwrapped.state[1]: 
-    sim.forward()
-
-startingObs = np.array([0 ,*env.unwrapped.get_obs_vec()])
-
-# 1. Call render ONCE to ensure the viewer window is initialized in the background
-env.unwrapped.mj_render()
-
-# 2. Access the unwrapped environment
-base_env = env.unwrapped
-mj_model = base_env.sim.model
-
-xlmString = base_env.sim.model.get_xml()
-with open("model.xml", "w") as f:
-    f.write(xlmString)
-
-# --- MODIFY CAMERA VIEWPOINT (MYOSUITE SPECIFIC) ---
-# We use a try/except block to safely find the MyoSuite camera
-try:
-    cam = base_env.sim.renderer._window.cam
-except AttributeError:
-    cam = base_env.sim.renderer.viewer.cam
-
-# Set the camera parameters
-cam.azimuth = 0      # Horizontal angle in degrees
-cam.elevation = 0    # Vertical angle in degrees
-cam.distance = 1.5       # Zoom level (Distance from target)
-
-# Set the X, Y, Z target position the camera is looking at
-cam.lookat[0] = 0.0      # $X$ coordinate
-cam.lookat[1] = -0.14      # $Y$ coordinate
-cam.lookat[2] = 1.2      # $Z$ coordinate (height)
-# ---------------------------------------------------
+def backend_environment(backend):
+    environ = os.environ.copy()
+    environ["MUJOCO_GL"] = backend
+    if backend in ("egl", "osmesa"):
+        environ["PYOPENGL_PLATFORM"] = backend
+    else:
+        environ.pop("PYOPENGL_PLATFORM", None)
+    return environ
 
 
+def configure_rendering(args):
+    """Select graphics before importing MuJoCo, MyoSuite, or PyOpenGL."""
+    show_viewer = False
+    if not args.headless:
+        # The usual Linux GLFW build needs X11 (including XWayland's DISPLAY).
+        has_display = sys.platform != "linux" or bool(os.environ.get("DISPLAY"))
+        if has_display:
+            show_viewer, _ = probe_python(
+                "import glfw; ok = glfw.init(); glfw.terminate(); "
+                "raise SystemExit(0 if ok else 1)", os.environ.copy(),
+            )
+        if args.headed and not show_viewer:
+            raise RuntimeError("No usable GLFW display. Use --headless on this system.")
 
+    requested = args.backend or os.environ.get("MUJOCO_GL")
+    if requested:
+        candidates = [requested.lower()]
+    elif show_viewer or sys.platform != "linux":
+        candidates = ["glfw"]
+    else:
+        candidates = ["egl", "osmesa"]
 
-# --- Print the action space muscle names (MYOSUITE SPECIFIC) ---
-muscle_names = [mj_model.id2name(i, 'actuator') for i in range(mj_model.nu)]
-
-print("Action space:")
-for i, name in enumerate(muscle_names):
-    print(f"  Index {i}: {name}")
-# ---------------------------------------------------
-
-
-
-
-
-
-# --- MODIFY OBJECTS (MYOSUITE SPECIFIC) ---
-for i in range(mj_model.ngeom):
-    geom_name = mj_model.geom(i).name
-    if i in [0, 1,2,3]:
-        mj_model.geom(i).rgba[3] = 0.0
-
-# 1. Call render ONCE to ensure the viewer window is initialized in the background
-# env.mj_render()
-# ---------------------------------------------------
-
-
-
-_frm = env.unwrapped.sim.renderer.render_offscreen(
-        width=300,
-        height=400,
-        camera_id=0
+    errors = []
+    for backend in candidates:
+        environ = backend_environment(backend)
+        ok, error = probe_python(
+            "import mujoco\n"
+            "model = mujoco.MjModel.from_xml_string('<mujoco/>')\n"
+            "data = mujoco.MjData(model)\n"
+            "with mujoco.Renderer(model, height=16, width=16) as renderer:\n"
+            "    renderer.update_scene(data)\n"
+            "    renderer.render()\n", environ,
+        )
+        if ok:
+            os.environ["MUJOCO_GL"] = backend
+            if "PYOPENGL_PLATFORM" in environ:
+                os.environ["PYOPENGL_PLATFORM"] = environ["PYOPENGL_PLATFORM"]
+            else:
+                os.environ.pop("PYOPENGL_PLATFORM", None)
+            print(f"Rendering: {'headed' if show_viewer else 'headless'} ({backend})")
+            return show_viewer
+        errors.append(f"{backend}: {error or 'graphics process exited unsuccessfully'}")
+    raise RuntimeError(
+        "Cannot initialize off-screen rendering. On headless Linux, install/configure "
+        "EGL drivers or Mesa OSMesa. Select a backend with --backend egl or "
+        "--backend osmesa (also overrides MUJOCO_GL).\n" + "\n".join(errors)
     )
-img = Image.fromarray(_frm)
-img.save("plt_starting_position.png")
 
 
-frames = []
-lstObs = []
-rewards = []
-lstObs.append(startingObs)
-# --- START THE SIMULATION (MYOSUITE SPECIFIC) ---
-# Run the simulation loop
-for action in runData["actions"]:
-    # env.mj_render()
-    
-    # Take a random action
-    obs, reward, terminated, truncated, info = env.step(action)
-    rewards.append(reward)
-    tmp = env.unwrapped.get_obs_dict(env.unwrapped.sim)
-    lstObs.append(np.array([base_env.sim.data.time, *[*tmp["qpos"], *tmp["qvel"], *tmp["act"] ], *obs]))
-    frame = base_env.sim.renderer.render_offscreen(
-        width=640,
-        height=480,
-        camera_id=0
-    )
-    frames.append(frame)
-
-print("Episode reward:", np.array(rewards).sum())
-
-# # Save a gif for the simulation
-imageio.mimsave(os.path.join(saveLocation,"plt_simulation.gif"), frames, fps=30)
-# ---------------------------------------------------
+def parse_args():
+    script_dir = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--headless", action="store_true", help="Save files without a viewer.")
+    mode.add_argument("--headed", action="store_true", help="Require an interactive viewer.")
+    parser.add_argument("--backend", choices=("glfw", "egl", "osmesa"))
+    parser.add_argument("--run-number", type=int, default=1)
+    parser.add_argument("--episode-index", type=int, default=2,
+                        help="Zero-based index in the saved episode histories.")
+    parser.add_argument("--checkpoint", type=Path, help="Override the model checkpoint path.")
+    parser.add_argument("--output-dir", type=Path, default=script_dir / "dump")
+    return parser.parse_args()
 
 
-# --- PLOT ---
-df = pd.DataFrame(lstObs, columns = ["time", "theta", "omega", *muscle_names, "thetaError", "omegaError"])
-plt.plot(df.time, df.theta)
-plt.title("Theta")
-plt.savefig(os.path.join(saveLocation,"plt_Theta_time.png"))
-plt.clf()
+def main():
+    args = parse_args()
+    show_viewer = configure_rendering(args)
 
-plt.plot(df.time, df.omega)
-plt.title("Omega")
-plt.savefig(os.path.join(saveLocation,"plt_Omega_time.png"))
-plt.clf()
+    # These imports must follow graphics backend selection.
+    import imageio.v2 as imageio
+    import matplotlib
+    matplotlib.use("Agg")  # Plots are saved to files in both modes.
+    import matplotlib.pyplot as plt
+    import mujoco
+    from myosuite.utils import gym
+    import numpy as np
+    import pandas as pd
+    from PIL import Image
+    import torch
+    from myoElbow1D_hill import registerEnv
+
+    run_dir = Path(__file__).resolve().parents[2] / "runs_data" / str(args.run_number)
+    checkpoint = args.checkpoint or run_dir / "SNN_PPO_0.003_0.2_10_0.99_1_maxSeed_10000.pth"
+    with (run_dir / "actions.pkl").open("rb") as file:
+        loaded_data = pickle.load(file)
+    main_file = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    run_data = loaded_data[args.episode_index]
+    extended_run_data = main_file["train_history"][args.episode_index]
+    print("Run Data:", run_data)
+    for label, key in (("Episode", "episode"), ("Won", "isWon"), ("State", "state"),
+                    ("Timesteps", "timesteps"), ("Points", "points")):
+        print(f"{label}:", extended_run_data[key])
+
+    kwargs = {
+        "target": 1.74533,
+        "suitableThetaRange": [1.6580635, 1.8325965],
+        "suitableOmegaRange": [-0.01, 0.01],
+        "activeTendons": ["BRA", "TRIlat"],
+        "rewardWeights": {
+            "shaping": 1, "distance": -0.1, "velocity": -0.1, "step": -0.1,
+            "inRange": 1, "inRangeTheta": 1, "inRangeThetaDot": 0,
+            "termination_success": 50, "termination_failure": 10, "truncation": 0,
+        },
+        "activationStep": 0.01,
+    }
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    registerEnv(**kwargs)
+    with ExitStack() as resources:
+        env = gym.make("myoElbow1D_hill", **kwargs)
+        resources.callback(env.close)
+        obs, _ = env.reset(seed=run_data["seed"])
+        base_env = env.unwrapped
+        sim = base_env.sim
+        sim.forward()
+        print("Seed:", run_data["seed"])
+        print("State:", base_env.state)
+        print("Observations:", base_env.get_obs_dict(sim))
+        (args.output_dir / "model.xml").write_text(sim.model.get_xml())
+
+        # A standalone camera works without creating any window.
+        cam = mujoco.MjvCamera()
+        mujoco.mjv_defaultFreeCamera(sim.model.ptr, cam)
+        cam.azimuth = 0
+        cam.elevation = 0
+        cam.distance = 1.5
+        cam.lookat[:] = (0.0, -0.14, 1.2)
+
+        muscle_names = [sim.model.id2name(i, "actuator") for i in range(sim.model.nu)]
+        print("Action space:")
+        for i, name in enumerate(muscle_names):
+            print(f"  Index {i}: {name}")
+        for i in range(min(4, sim.model.ngeom)):
+            sim.model.geom(i).rgba[3] = 0.0
+
+        viewer = None
+        if show_viewer:
+            from mujoco import viewer as mj_viewer
+            viewer = resources.enter_context(mj_viewer.launch_passive(sim.model.ptr, sim.data.ptr))
+            with viewer.lock():
+                viewer.cam.azimuth = cam.azimuth
+                viewer.cam.elevation = cam.elevation
+                viewer.cam.distance = cam.distance
+                viewer.cam.lookat[:] = cam.lookat
+            viewer.sync()
+
+        # MyoSuite caches its renderer's initial dimensions; use one size throughout.
+        renderer = sim.renderer
+        first_frame = renderer.render_offscreen(width=640, height=480, camera_id=cam)
+        resources.callback(renderer._renderer.close)
+        Image.fromarray(first_frame).save(args.output_dir / "plt_starting_position.png")
+
+        def observation_row(observation):
+            values = base_env.get_obs_dict(sim)
+            return [sim.data.time, *values["qpos"], *values["qvel"], *values["act"], *observation]
+
+        rows = [observation_row(obs)]
+        frames = []
+        rewards = []
+        for action in run_data["actions"]:
+            # Closing the viewer does not interrupt file generation.
+            if viewer is not None and viewer.is_running():
+                with viewer.lock():
+                    obs, reward, terminated, truncated, info = env.step(action)
+                viewer.sync()
+            else:
+                obs, reward, terminated, truncated, info = env.step(action)
+            rewards.append(reward)
+            rows.append(observation_row(obs))
+            frames.append(renderer.render_offscreen(width=640, height=480, camera_id=cam))
+
+        print("Episode reward:", np.sum(rewards))
+        imageio.mimsave(args.output_dir / "plt_simulation.gif", frames or [first_frame], duration=1000 / 30, loop=0)
+
+    # Accommodate both older two-value observations and current activation inputs.
+    observation_columns = ["thetaError", "omegaError"] + [
+        f"activationCommand_{i}" for i in range(len(obs) - 2)
+    ]
+    df = pd.DataFrame(rows, columns=["time", "theta", "omega", *muscle_names, *observation_columns])
+    for column, title in (("theta", "Theta"), ("omega", "Omega")):
+        fig, ax = plt.subplots()
+        ax.plot(df.time, df[column])
+        ax.set_title(title)
+        fig.savefig(args.output_dir / f"plt_{title}_time.png")
+        plt.close(fig)
+
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+    axes = axes.flatten()
+    for ax, name in zip(axes, muscle_names):
+        ax.plot(df.time, df[name])
+        ax.set_title(name)
+        ax.grid(True)
+        ax.set_ylim([-1, 1])
+    for ax in axes[len(muscle_names):]:
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(args.output_dir / "plot_muscle_activations.png")
+    plt.close(fig)
+    print(f"Saved visualization to {args.output_dir.resolve()}")
 
 
-signals = df.columns[3:-2]   # everything except "time"
-time = df["time"]
-fig, axes = plt.subplots(2, 3, figsize=(15, 8))
-axes = axes.flatten()
-for ax, col in zip(axes, signals):
-    ax.plot(time, df[col])
-    ax.set_title(col)
-    ax.grid(True)
-    ax.set_ylim([-1,1])
-for ax in axes[len(signals):]:
-    ax.axis("off")
-plt.tight_layout()
-plt.savefig(os.path.join(saveLocation,"plot_muscle_activations.png"))
-plt.close()
-
-
-
-# ---------------------------------------------------
-
+if __name__ == "__main__":
+    main()
 
 
 
