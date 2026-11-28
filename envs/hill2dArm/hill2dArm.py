@@ -266,6 +266,7 @@ class hill2dArm(gym.Env):
         terminated = False
         truncated = False
         won = False
+        self._terminationReason = None
 
         # Suitability conditions
         cond1 = (self.envParams["suitableThetaRange"][0] <= self.state[0] <= self.envParams["suitableThetaRange"][1]) or np.isclose(self.envParams["suitableThetaRange"][0], self.state[0]) or np.isclose(self.envParams["suitableThetaRange"][1], self.state[0])
@@ -283,7 +284,7 @@ class hill2dArm(gym.Env):
             # print("IN RANGE")
             
             # Termination condition: Forearm position and velocity inside the range for 10 timesteps
-            if self.targetStepsInRange < self._stepsInRange:
+            if self._stepsInRange >= self.targetStepsInRange:
                 __successReward = 1
                 terminated = True
                 won = True
@@ -294,12 +295,16 @@ class hill2dArm(gym.Env):
         # Termination condition: Forearm out of bounds
         if not (self.envParams["thetaMin"] < self.state[0] < self.envParams["thetaMax"]) or np.isclose(self.envParams["thetaMin"], self.state[0]) or np.isclose(self.envParams["thetaMax"], self.state[0]):
             __failureReward = -1
+            __successReward = 0
+            won = False
             terminated = True
-
-        # Truncation condition: Surpassing maxStepNumber
-        if self.envParams["maxStepNumber"] <= self._stepNum:
+            self._terminationReason = "joint_limit"
+        elif won:
+            self._terminationReason = "success"
+        elif self.envParams["maxStepNumber"] <= self._stepNum:
             __failureReward = -1
             truncated = True
+            self._terminationReason = "timeout"
 
         # DEBUG
         if __successReward == 1: 
@@ -378,14 +383,31 @@ class hill2dArm(gym.Env):
 
     # PART 04- Gymnasium environmert (reset) ===================================================================
     # ==========================================================================================================
+    def _physical_info(self):
+        return {
+            "angleRad": float(self.state[0]),
+            "angularVelocityRadPerSec": float(self.state[1]),
+            "targetAngleRad": float(self.target),
+            "elapsedTimeSeconds": float(self._stepNum * self.envParams["dt"]),
+            "isWon": self._terminationReason == "success",
+            "terminationReason": self._terminationReason,
+        }
+
     def reset(self, initState = None, seed = None, options = None):
+        if initState is None and options is not None:
+            initState = options.get("initState")
+        activation = float((options or {}).get("initialMuscleActivation", 0.0))
+        if not np.isfinite(activation) or not 0 <= activation <= 1:
+            raise ValueError("initialMuscleActivation must be between 0 and 1")
         super().reset(seed=seed)
         rng = np.random.default_rng(seed=seed)
 
         if initState is not None:
             # Use a pre-defined starting point.
             # Should have the same diemnsions as self.observation_space
-            self.state = initState
+            self.state = np.array(initState, dtype=float, copy=True)
+            if self.state.shape != (2,) or not np.isfinite(self.state).all():
+                raise ValueError("initState must contain a finite angle and velocity")
         else:
             # Reset to a random state
             # self.state = np.array([rng.uniform(0, self.envParams["thetaMax"]), rng.uniform(-self.envParams["omegaMax"], self.envParams["omegaMax"])], dtype=np.float32)
@@ -398,12 +420,13 @@ class hill2dArm(gym.Env):
         # Restart the step number
         self._stepNum = 0
         self._stepsInRange = 0
+        self._terminationReason = None
         self._episode_reward = 0
         self.envSave = None
 
         # Restart muscle params
-        self.bicepsActivation = 0
-        self.tricepsActivation = 0
+        self.bicepsActivation = activation
+        self.tricepsActivation = activation
 
         # Restart the shaping reward
         self.prevShapingReward = 0
@@ -445,7 +468,7 @@ class hill2dArm(gym.Env):
         if 200 < len(self.endHistory): 
             self.endHistory.pop(0)
         
-        return np.array([self.state[0]-self.target, self.state[1]-self.targetVelocity]), {}
+        return np.array([self.state[0]-self.target, self.state[1]-self.targetVelocity]), self._physical_info()
 
     # PART 04- Gymnasium environmert (step) ====================================================================
     # ==========================================================================================================
@@ -543,6 +566,7 @@ class hill2dArm(gym.Env):
             "isWon": won
             } # DEBUG
         self.action_history[action] = self.action_history[action] + 1  # DEBUG
+        info.update(self._physical_info())
 
         return np.array([self.state[0]-self.target, self.state[1]-self.targetVelocity]), reward, terminated, truncated, info
 

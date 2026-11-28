@@ -119,6 +119,7 @@ if __name__ == "__main__":
     startEpisode = 0
     startEbsilon = None
     lstHistory = None
+    overallTimestep = 0
 
     # Making the memory buffer object
     memorySize = 100_000 # The length of the entire memory
@@ -130,11 +131,11 @@ if __name__ == "__main__":
             "qNetwork_model": qNetwork_model,
             "optimizer_main": optimizer_main,
             "targetQNetwork_model": targetQNetwork_model,
-            "trainingParams": [startEpisode, startEbsilon, lstHistory, eDecay, NUM_ENVS, mem]
+            "trainingParams": [startEpisode, startEbsilon, lstHistory, eDecay, NUM_ENVS, mem, overallTimestep]
         }
 
         # NUM_ENVS is a constant and is defined when running the script for the first time, So we disregard re-loading it
-        qNetwork_model, optimizer_main, targetQNetwork_model, startEpisode, startEbsilon, lstHistory, eDecay, _, mem = loadNetwork(os.path.join(runSavePath, saveFileName), **load_params)
+        qNetwork_model, optimizer_main, targetQNetwork_model, startEpisode, startEbsilon, lstHistory, eDecay, _, mem, overallTimestep = loadNetwork(os.path.join(runSavePath, saveFileName), "DDQN", **load_params)
         print("Continuing from episode:", startEpisode)
 
     print(f"Device is: {__device}")
@@ -192,6 +193,7 @@ if __name__ == "__main__":
 
             # Take a step
             observation, reward, terminated, truncated, info = env.step(action)
+            overallTimestep += 1
 
             # Store the experience of the current step in an experience deque.
             mem.addNew(agentExp(state, action,reward, observation,True if terminated or truncated else False))
@@ -265,7 +267,12 @@ if __name__ == "__main__":
                     'qNetwork_optimizer_state_dict': optimizer_main.state_dict(),
                     'targetQNetwork_state_dict': targetQNetwork_model.state_dict(),
                     'targetQNetwork_optimizer_state_dict': optimizer_target.state_dict(),
-                    'hyperparameters': {"ebsilon": ebsilon, "eDecay": eDecay, "NUM_ENVS": NUM_ENVS},
+                    'hyperparameters': {
+                        "ebsilon": ebsilon,
+                        "eDecay": eDecay,
+                        "NUM_ENVS": NUM_ENVS,
+                        "overallTimestep": overallTimestep
+                    },
                     "elapsedTime": int(time.time() - tstart),
                     "train_history": lstHistory,
                     "experiences": {

@@ -223,6 +223,16 @@ class ObservationNormalizer_RMS:
         self.rms = RunningMeanStd(obsShape)
         self.clipRange = clipRange
 
+    def state_dict(self):
+        return {"mean": self.rms.mean.copy(), "var": self.rms.var.copy(),
+                "count": self.rms.count, "clipRange": self.clipRange}
+
+    def load_state_dict(self, state):
+        self.rms.mean = np.array(state["mean"], copy=True)
+        self.rms.var = np.array(state["var"], copy=True)
+        self.rms.count = state["count"]
+        self.clipRange = state["clipRange"]
+
     def normalize(self, obs, update=True):
         if update:
             self.rms.update(obs)
@@ -595,15 +605,17 @@ def saveModel(data, location, backup = True, upload = {}):
         backup: bool: If True, a backup of the old file will be created in
             <Backup> directory inside the provided location.
     """
-    # First create a backup if the file exists
-    if backup:
-        if os.path.isfile(location):
+    # Finish writing before replacing the current checkpoint.
+    temporary = str(location) + ".tmp"
+    try:
+        torch.save(data, temporary)
+        if backup and os.path.isfile(location):
             os.makedirs(os.path.join(os.path.dirname(location), "Backups"), exist_ok = True) # Make the "Backups" directory if need be
             shutil.copy2(location, os.path.join(os.path.dirname(location), "Backups")) # Copy the file
-            os.remove(location)
-    
-    # Save the data
-    torch.save(data, location)
+        os.replace(temporary, location)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 def backUpToCloud(filePath = None, obj = None, objName = None, info: dict = None) -> Union[str, None]:
     """
@@ -744,6 +756,7 @@ def loadNetwork(fileName, algorithm, **kwargs):
                 eDecay (float): The decay of ebsilon
                 NUM_ENVS (int): The number of agents
                 mem (ReplayMemory): An instance of replay memory object
+                numTimesteps (int): The number of timesteps the training has run for
             
             algorithm: "PPO":
             actor_network (torch.nn): The actor_network
@@ -755,6 +768,7 @@ def loadNetwork(fileName, algorithm, **kwargs):
                 parameters in-place:
                 startEpisode (int): The episode number to start from
                 lstHistory (list): The list holding the training history
+                numTimesteps (int): The number of timesteps the training has run for
     """
     # Check if all necessary data has been given so it can be overwritten 
     # when loaded and passed back to the user
@@ -763,7 +777,7 @@ def loadNetwork(fileName, algorithm, **kwargs):
         assert "optimizer_main" in kwargs.keys(), "Please pass the optimizer_main object"
         assert "targetQNetwork_model" in kwargs.keys(), "Please pass the targetQNetwork_model object"
         assert "trainingParams" in kwargs.keys(), "Please pass the trainingParams object"
-        if len(kwargs["trainingParams"]) != 6: print( f"You should enter the following parameters in the order: startEpisode, startEbsilon, lstHistory, eDecay, mem.")
+        if len(kwargs["trainingParams"]) != 7: print( f"You should enter the following parameters in the order: startEpisode, startEbsilon, lstHistory, eDecay, NUM_ENVS, mem and overallTimestep.")
         
         if os.path.isfile(fileName):
             try:
@@ -789,12 +803,11 @@ def loadNetwork(fileName, algorithm, **kwargs):
                 kwargs["targetQNetwork_model"].load_state_dict(__data["targetQNetwork_state_dict"]) # Model weights
 
                 # Load process parameters
-                kwargs["trainingParams"][0] = __data["episode"] # Starting episode number
+                kwargs["trainingParams"][0] = __data.get("completedEpisodes", __data["episode"] + 1)
                 kwargs["trainingParams"][1] = __data["hyperparameters"]["ebsilon"] # Starting ebsilon
                 kwargs["trainingParams"][2] = __data["train_history"]
                 kwargs["trainingParams"][3] = __data["hyperparameters"]["eDecay"]
                 kwargs["trainingParams"][4] = __data["hyperparameters"]["NUM_ENVS"]
-
                 kwargs["trainingParams"][5].loadExperiences(
                     __data["experiences"]["state"],
                     __data["experiences"]["action"],
@@ -802,6 +815,8 @@ def loadNetwork(fileName, algorithm, **kwargs):
                     __data["experiences"]["nextState"],
                     __data["experiences"]["done"],
                 )
+                kwargs["trainingParams"][6] = __data["hyperparameters"].get("overallTimestep", 0)
+                _restore_evaluation_state(__data, kwargs)
                 
                 # All changes are in-place, however, we return the changed objects for convenience
                 return (
@@ -814,6 +829,7 @@ def loadNetwork(fileName, algorithm, **kwargs):
                     kwargs["trainingParams"][3],  # eDecay
                     kwargs["trainingParams"][4],  # environment/agent number
                     kwargs["trainingParams"][5],  # mem
+                    kwargs["trainingParams"][6],  # numTimesteps
                 )
 
             except Exception as e:
@@ -827,7 +843,7 @@ def loadNetwork(fileName, algorithm, **kwargs):
         assert "optimizer_actor" in kwargs.keys(), "Please pass the optimizer_actor object"
         assert "optimizer_critic" in kwargs.keys(), "Please pass the optimizer_critic object"
         assert "trainingParams" in kwargs.keys(), "Please pass the trainingParams object"
-        if len(kwargs["trainingParams"]) != 2: print( f"You should enter the following parameters in the order: startEpisode, lstHistory.")
+        if len(kwargs["trainingParams"]) != 3: print( f"You should enter the following parameters in the order: startEpisode, lstHistory and overallTimestep.")
         
         if os.path.isfile(fileName):
             try:
@@ -856,6 +872,8 @@ def loadNetwork(fileName, algorithm, **kwargs):
                 # Load process parameters
                 kwargs["trainingParams"][0] = __data["episode"] # Starting episode number
                 kwargs["trainingParams"][1] = __data["train_history"]
+                kwargs["trainingParams"][2] = __data.get("overallTimestep", __data.get("timestep", 0))
+                _restore_evaluation_state(__data, kwargs)
                 
                 # All changes are in-place, however, we return the changed objects for convenience
                 return (
@@ -873,6 +891,14 @@ def loadNetwork(fileName, algorithm, **kwargs):
                 return None
         else:
             raise Exception(f"Couldn't load the file. File {fileName} does not exist")
+
+def _restore_evaluation_state(checkpoint, objects):
+    normalizer = objects.get("normalizer")
+    if normalizer is not None and checkpoint.get("normalizer_state") is not None:
+        normalizer.load_state_dict(checkpoint["normalizer_state"])
+    if objects.get("evaluation") is not None:
+        objects["evaluation"].load_state_dict(checkpoint.get("evaluation_state", {}))
+
 
 def modelParamParser():
     """

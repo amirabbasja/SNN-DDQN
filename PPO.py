@@ -8,6 +8,7 @@ from models import *
 import time, os, random
 import json
 from utils import plotEpisodeReward, plotTrainingProcess, plotGradientNorms, loadNetwork, saveModel, checkWinCondition
+from evaluation import PeriodicEvaluation
 
 class PPO:
     def __init__(self, sessionName, args, networks):
@@ -101,8 +102,14 @@ class PPO:
         if args["algorithm_options"]["advantage_method"] == "gae":
             assert "gae_lambda" in args["algorithm_options"], "GAE lambda parameter is required in args for GAE advantage method"
         
-        if not("maxEpisodes" in args["stop_condition"] or "maxAvgPoint" in args["stop_condition"]):
-            raise ValueError("Stop conditions should be emphasized in stop_condition, either maxEpisodes or maxAvgPoint should be emphasized")
+        for name in ("maxEpisodes", "maxAvgPoint", "maxTimesteps"):
+            limit = args["stop_condition"].get(name)
+            if limit is None:
+                continue
+            if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not np.isfinite(limit):
+                raise ValueError(f"stop_condition.{name} must be a finite number or null")
+            if name != "maxAvgPoint" and (limit < 0 or int(limit) != limit):
+                raise ValueError(f"stop_condition.{name} must be a nonnegative integer")
 
         # Set pytorch parameters: The device (CPU or GPU) and data types
         self.device = torch.device("cpu") # Force CPU for now. TODO: Add support for GPU => torch.device("cuda") if torch.cuda.is_available() else torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
@@ -128,6 +135,10 @@ class PPO:
         self.envOptions = args["env_options"]
         self.stateSize = args["stateSize"]
         self.stop_condition = args["stop_condition"]
+        self.evaluation = PeriodicEvaluation(
+            args["algorithm_options"].get("evaluation"), self.env, self.envOptions,
+            output_dir=os.path.join(self.runSavePath, "evaluation"),
+        )
 
         # Normalizer functions (if any)
         self.normalizer = None
@@ -191,6 +202,8 @@ class PPO:
             try:
                 # Load necessary parameters to resume the training from most recent run 
                 load_params = {
+                    "evaluation": self.evaluation,
+                    "normalizer": self.normalizer,
                     "critic_network": self.criticNetwork,
                     "actor_network": self.actorNetwork,
                     "optimizer_critic": self.optimCritic,
@@ -326,7 +339,7 @@ class PPO:
                 if self.debugMode:
                     episodeActions.append(action)
                 
-                if terminated or truncated: break 
+                if terminated or truncated or self._finishTime < time.time(): break
             
             episodeNumber += 1
 
@@ -366,24 +379,6 @@ class PPO:
                 })
 
 
-            # Save model weights and parameters periodically (For later use)
-            if self.localBackup:
-                if (episodeNumber + 1) % 100 == 0 or episodeNumber == 2:
-                    backUpData = {
-                        "episode": episodeNumber,
-                        "timestep": self.overallTimestep,
-                        'actor_network_state_dict':  self.actorNetwork.state_dict(),
-                        'critic_network_state_dict': self.criticNetwork.state_dict(),
-                        'optimizer_actor_state_dict': self.optimActor.state_dict(),
-                        'optimizer_critic_state_dict': self.optimCritic.state_dict(),
-                        "elapsedTime": int(time.time() - startTimestamp),
-                        "train_history": self.lstHistory,
-                    }
-
-                    # Save the episode number
-                    self.latestCheckpoint = episodeNumber
-                    saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
-            
             # Upload the lightweight progress data to cloud
             if self.uploadToCloud:
                 raise Exception("Upload to cloud not implemented for PPO yet")
@@ -415,7 +410,6 @@ class PPO:
                 # update averages
                 self.avgActorLoss = np.array(self.actorLossMem[-self.avgWindow:]).mean()
                 self.avgCriticLoss = np.array(self.criticLossMem[-self.avgWindow:]).mean()
-                self.avgReward = np.array(self.rewardsMem[-self.avgWindow:]).mean()
             
             self._lastPrintTime = self._printProgress(
                 1, self._lastPrintTime, self._trainingStartTime,
@@ -430,38 +424,17 @@ class PPO:
             batchRewards.append(episodeRewards)
             cumEpisodeRewards.append(np.array(episodeRewards).sum())
                         
-            # Check stop conditions
-            if self._stopTraining_maxAvgPoint(self.avgReward) or self._stopTraining_maxEpisodes(episodeNumber): 
-                # Change the conf.json and  training_details.json files
-                    # training_details.json file
-                with open(os.path.join(self.runSavePath, f"training_details.json"), 'w') as f:
-                    cond1 = self._stopTraining_maxAvgPoint(self.avgReward)
-                    cond2 = self._stopTraining_maxEpisodes(episodeNumber)
-                    stopReason = "maxAvgPoint" if cond1 and not cond2 else "maxEpisodes" if cond2 and not cond1 else  "maxAvgPoint and maxEpisodes" if cond1 and cond2 else None
-                    episodeData.update({"stopReason": stopReason})
-                    json.dump(episodeData, f, indent=2)
+            self.avgReward = float(np.mean([row["points"] for row in self.lstHistory[-self.avgWindow:]]))
 
-                # conf.json file
-                with open(os.path.join(self.runSavePath, f"conf.json"), 'r+') as f:
-                    _conf = json.load(f)
-                    _conf["finished"] = True
-                    f.seek(0)  # Move pointer back to start
-                    f.truncate()  # Clear the file
-                    json.dump(_conf, f, indent=4)
-
-                # conf.json file
-                with open('conf.json', 'r+') as f:
-                    _conf = json.load(f)
-                    _conf["finished"] = True
-                    f.seek(0)  # Move pointer back to start
-                    f.truncate()  # Clear the file
-                    json.dump(_conf, f, indent=4)
-
-                # Stop training
+            # Include the current batch, which learn() has not counted yet.
+            if self._finishIfLimitReached(episodeNumber, t):
                 _stopTraining = True
                 break
+            # Update this batch before evaluating, without crossing the milestone.
+            if (self.evaluation.is_due(episodeNumber) or episodeNumber >= self.totalEpisodes
+                    or self._finishTime < time.time()):
+                break
 
-        
         batchObs = torch.from_numpy(np.asarray(batchObs, dtype=np.float32))
         # Use torch.long for Categorical distribution actions | torch.float32 for MultivariateNormal distribution actions
         # Robustly convert actions to a 1D int64 tensor to avoid 'len() of unsized object'
@@ -502,8 +475,17 @@ class PPO:
         self._lastPrintTime = time.time()
         self._trainingStartTime = time.time()
         _finishTime = self._trainingStartTime + self.maxRunTime
+        self._finishTime = _finishTime
+
+        if self.lstHistory:
+            self.avgReward = float(np.mean([row["points"] for row in self.lstHistory[-self.avgWindow:]]))
+        if self.evaluation.run_if_due(episode, self.actorNetwork, self.normalizer) is not None and self.localBackup:
+            self._saveCheckpoint(episode)
+        if self._finishIfLimitReached(episode):
+            return self.rewardsMem, self.actorLossMem, self.criticLossMem
 
         while episode < self.totalEpisodes:
+            batch_start_episode = episode
             # Collect data for each batch
             batchObs, batchActions, batchLogProbs, batchRewardsToGo, batchEpisodeLengths, batchRewards, cumEpisodeRewards, _stopTraining = self.rollout(episode)
             episode += len(batchEpisodeLengths)
@@ -565,10 +547,35 @@ class PPO:
                     hist["avgActorLoss"] = None
                     hist["avgCriticLoss"] = None
             
+            evaluated = self.evaluation.run_if_due(episode, self.actorNetwork, self.normalizer)
+            # Save only after the batch update, with its completed evaluation marker.
+            if self.localBackup and (
+                evaluated is not None or episode // 100 > batch_start_episode // 100
+                or batch_start_episode < 2 <= episode or _stopTraining
+                or episode >= self.totalEpisodes or _finishTime < time.time()
+            ):
+                self._saveCheckpoint(episode)
+
             if _finishTime < time.time(): break
             if _stopTraining: break
 
         return self.rewardsMem, self.actorLossMem, self.criticLossMem
+
+    def _saveCheckpoint(self, completed_episodes):
+        backUpData = {
+            "episode": completed_episodes,
+            "overallTimestep": self.overallTimestep,
+            "actor_network_state_dict": self.actorNetwork.state_dict(),
+            "critic_network_state_dict": self.criticNetwork.state_dict(),
+            "optimizer_actor_state_dict": self.optimActor.state_dict(),
+            "optimizer_critic_state_dict": self.optimCritic.state_dict(),
+            "elapsedTime": int(time.time() - self._trainingStartTime),
+            "train_history": self.lstHistory,
+            "evaluation_state": self.evaluation.state_dict(),
+            "normalizer_state": self.normalizer.state_dict() if hasattr(self.normalizer, "state_dict") else None,
+        }
+        saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
+        self._latestCheckpoint = completed_episodes
 
     def plotProgress(self):
         """
@@ -670,6 +677,9 @@ class PPO:
         """
         Noramlizes the advantage
         """
+        # A rollout ending at an evaluation boundary may contain only one step.
+        if advantage.numel() == 1:
+            return advantage - advantage.mean()
         return (advantage - advantage.mean()) / (advantage.std() + 1e-10)
 
     def calculateAdvantage(self, methods, **kwargs):
@@ -695,7 +705,7 @@ class PPO:
     def evaluate(self, batchObs, batchActs):
         # Query critic network for a value V for each obs in batchObs
         V, _ = self.criticNetwork(batchObs)
-        V = torch.squeeze(V)
+        V = V.squeeze(-1)
         
         # # For continuous action spaces, choose below:
         # distMean = self.actorNetwork(batchObs)
@@ -755,21 +765,56 @@ class PPO:
         """
         Saves self.lstActions to a pickle file at the given path.
         """
-        import pickle  # local import to avoid modifying global imports
+        import pickle  # local import to avoid modifying global importss
         os.makedirs(os.path.dirname(savePath), exist_ok=True)
         with open(savePath, "wb") as f:
             pickle.dump(self.lstActions, f)
     
+    def _stopTraining_maxTimesteps(self, pendingSteps=0):
+        """Include steps collected in the current PPO batch, if any."""
+        limit = self.stop_condition.get("maxTimesteps")
+        return limit is not None and self.overallTimestep + pendingSteps >= limit
+
+    def _finishIfLimitReached(self, episode, pendingSteps=0):
+        reasons = []
+        if self._stopTraining_maxAvgPoint(self.avgReward):
+            reasons.append("maxAvgPoint")
+        if self._stopTraining_maxEpisodes(episode):
+            reasons.append("maxEpisodes")
+        if self._stopTraining_maxTimesteps(pendingSteps):
+            reasons.append("maxTimesteps")
+        if not reasons:
+            return False
+
+        # Build fresh details even when stopping before the first periodic save.
+        details = {
+            "session_name": self.sessionName,
+            "episode": episode,
+            "avg_reward": float(self.avgReward),
+            "overallTimestep": int(self.overallTimestep + pendingSteps),
+            "stopReason": " and ".join(reasons),
+        }
+        with open(os.path.join(self.runSavePath, "training_details.json"), "w") as f:
+            json.dump(details, f, indent=2)
+        for path in (os.path.join(self.runSavePath, "conf.json"), "conf.json"):
+            with open(path, "r+") as f:
+                config = json.load(f)
+                config["finished"] = True
+                f.seek(0)
+                f.truncate()
+                json.dump(config, f, indent=4)
+        return True
+
     def _stopTraining_maxEpisodes(self, episode):
         """
         Returns True if maxEpisodes is reached. The 
         """
-        if self.stop_condition["maxEpisodes"] <= episode: return True
-        else: return False
+        limit = self.stop_condition.get("maxEpisodes")
+        return limit is not None and episode >= limit
 
     def _stopTraining_maxAvgPoint(self, epPointAvg):
         """
         Returns True if maxAvgPoint is reached
         """
-        if self.stop_condition["maxAvgPoint"] <= epPointAvg: return True
-        else: return False
+        limit = self.stop_condition.get("maxAvgPoint")
+        return limit is not None and epPointAvg >= limit

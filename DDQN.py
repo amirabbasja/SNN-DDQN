@@ -7,6 +7,7 @@ import random
 import time
 from utils import *
 from models import *
+from evaluation import PeriodicEvaluation
 
 
 class DDQN():
@@ -106,8 +107,14 @@ class DDQN():
         if args["algorithm_options"] == None or args["algorithm_options"] == {}:
             raise ValueError("algorithm_options cannot be None or empty for DDQN")
         
-        if not("maxEpisodes" in args["stop_condition"] or "maxAvgPoint" in args["stop_condition"]):
-            raise ValueError("Stop conditions should be emphasized in stop_condition, either maxEpisodes or maxAvgPoint should be emphasized")
+        for name in ("maxEpisodes", "maxAvgPoint", "maxTimesteps"):
+            limit = args["stop_condition"].get(name)
+            if limit is None:
+                continue
+            if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not np.isfinite(limit):
+                raise ValueError(f"stop_condition.{name} must be a finite number or null")
+            if name != "maxAvgPoint" and (limit < 0 or int(limit) != limit):
+                raise ValueError(f"stop_condition.{name} must be a nonnegative integer")
 
         # Set pytorch parameters: The device (CPU or GPU) and data types
         self.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
@@ -133,6 +140,10 @@ class DDQN():
         self.envOptions = args["env_options"]
         self.stateSize = args["stateSize"]
         self.stop_condition = args["stop_condition"]
+        self.evaluation = PeriodicEvaluation(
+            args["algorithm_options"].get("evaluation"), self.env, self.envOptions,
+            output_dir=os.path.join(self.runSavePath, "evaluation"),
+        )
 
         # Normalizer functions (if any)
         self.normalizer = None
@@ -187,9 +198,12 @@ class DDQN():
         self.lstHistory = None
         self.wonHistory = []
         self.avgReward = -float("inf")
+        self.overallTimestep = 0
         if self.continueLastRun and os.path.isfile(os.path.join(self.runSavePath, self.saveFileName)):
             # Load necessary parameters to resume the training from most recent run 
             load_params = {
+                "evaluation": self.evaluation,
+                "normalizer": self.normalizer,
                 "qNetwork_model": self.qNetwork_model,
                 "optimizer_main": self.optimizer_main,
                 "targetQNetwork_model": self.targetQNetwork_model,
@@ -199,12 +213,13 @@ class DDQN():
                     self.lstHistory, 
                     self.eDecay, 
                     self.NUM_ENVS, 
-                    self.mem
+                    self.mem,
+                    self.overallTimestep
                 ]
             }
 
             # NUM_ENVS is a constant and is defined when running the script for the first time, So we disregard re-loading it
-            self.qNetwork_model, self.optimizer_main, self.targetQNetwork_model, self.startEpisode, self.startEbsilon, self.lstHistory, self.eDecay, _, self.mem = loadNetwork(os.path.join(self.runSavePath, self.saveFileName), "DDQN", **load_params)
+            self.qNetwork_model, self.optimizer_main, self.targetQNetwork_model, self.startEpisode, self.startEbsilon, self.lstHistory, self.eDecay, _, self.mem, self.overallTimestep = loadNetwork(os.path.join(self.runSavePath, self.saveFileName), "DDQN", **load_params)
             
             self.qNetwork_model = self.qNetwork_model.to(self.device, dtype = self.dtype)
             self.targetQNetwork_model = self.targetQNetwork_model.to(self.device, dtype = self.dtype)
@@ -375,25 +390,61 @@ class DDQN():
         
         return lastPrintTime
 
+    def _stopTraining_maxTimesteps(self, pendingSteps=0):
+        """Include steps collected in the current PPO batch, if any."""
+        limit = self.stop_condition.get("maxTimesteps")
+        return limit is not None and self.overallTimestep + pendingSteps >= limit
+
+    def _finishIfLimitReached(self, episode, pendingSteps=0):
+        reasons = []
+        if self._stopTraining_maxAvgPoint(self.avgReward):
+            reasons.append("maxAvgPoint")
+        if self._stopTraining_maxEpisodes(episode):
+            reasons.append("maxEpisodes")
+        if self._stopTraining_maxTimesteps(pendingSteps):
+            reasons.append("maxTimesteps")
+        if not reasons:
+            return False
+
+        # Build fresh details even when stopping before the first periodic save.
+        details = {
+            "session_name": self.sessionName,
+            "episode": episode,
+            "avg_reward": float(self.avgReward),
+            "overallTimestep": int(self.overallTimestep + pendingSteps),
+            "stopReason": " and ".join(reasons),
+        }
+        with open(os.path.join(self.runSavePath, "training_details.json"), "w") as f:
+            json.dump(details, f, indent=2)
+        for path in (os.path.join(self.runSavePath, "conf.json"), "conf.json"):
+            with open(path, "r+") as f:
+                config = json.load(f)
+                config["finished"] = True
+                f.seek(0)
+                f.truncate()
+                json.dump(config, f, indent=4)
+        return True
+
     def _stopTraining_maxEpisodes(self, episode):
         """
         Returns True if maxEpisodes is reached. The 
         """
-        if self.stop_condition["maxEpisodes"] <= episode: return True
-        else: return False
+        limit = self.stop_condition.get("maxEpisodes")
+        return limit is not None and episode >= limit
 
     def _stopTraining_maxAvgPoint(self, epPointAvg):
         """
         Returns True if maxAvgPoint is reached
         """
-        if self.stop_condition["maxAvgPoint"] <= epPointAvg: return True
-        else: return False
+        limit = self.stop_condition.get("maxAvgPoint")
+        return limit is not None and epPointAvg >= limit
 
     def train(self):
         """
         Starts the training process
         """
         __trainingStartTime = time.time()
+        self._trainingStartTime = __trainingStartTime
         __finishTime = __trainingStartTime + self.maxRunTime
         __device = self.device
         __dtype = self.dtype
@@ -406,6 +457,11 @@ class DDQN():
         latestCheckpoint = 0
         _lastPrintTime = 0
         self._last100WinPercentage = 0
+
+        if self.evaluation.run_if_due(self.startEpisode, self.qNetwork_model, self.normalizer) is not None and self.localBackup:
+            self._saveCheckpoint(self.startEpisode)
+        if self._finishIfLimitReached(self.startEpisode):
+            return True
 
         for episode in range(self.startEpisode, self.nEpisodes):
             initialSeed = random.randint(1,1_000_000_000) # The random seed that determines the episode's I.C.
@@ -440,8 +496,8 @@ class DDQN():
 
                 # Take a step
                 observation, reward, terminated, truncated, info = self.env.step(action)
-
-
+                self.overallTimestep += 1
+                
                 # Normalize observation
                 if self.normalizeObservations:
                     observation = self.normalizer.normalize(observation, update = True)
@@ -526,30 +582,11 @@ class DDQN():
             # Decay ebsilon
             self.ebsilon = self.decayEbsilon(self.ebsilon, self.eDecay, self.endEbsilon)
 
-            # Save model weights and parameters periodically (For later use)
-            if self.localBackup:
-                if (episode + 1) % 100 == 0 or episode == 2:
-                    _exp = self.mem.exportExperience()
-                    backUpData = {
-                        "episode": episode,
-                        'qNetwork_state_dict': self.qNetwork_model.state_dict(),
-                        'qNetwork_optimizer_state_dict': self.optimizer_main.state_dict(),
-                        'targetQNetwork_state_dict': self.targetQNetwork_model.state_dict(),
-                        'targetQNetwork_optimizer_state_dict': self.optimizer_target.state_dict(),
-                        'hyperparameters': {"ebsilon": self.ebsilon, "eDecay": self.eDecay, "NUM_ENVS": self.NUM_ENVS},
-                        "elapsedTime": int(time.time() - __trainingStartTime),
-                        "train_history": self.lstHistory,
-                        "experiences": {
-                            "state": _exp["state"],
-                            "action": _exp["action"],
-                            "reward": _exp["reward"],
-                            "nextState": _exp["nextState"],
-                            "done": _exp["done"]
-                        }
-                    }
-                    # Save the episode number
-                    latestCheckpoint = episode
-                    saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
+            # DDQN indices are zero-based; evaluate and save completed episode counts.
+            evaluated = self.evaluation.run_if_due(episode + 1, self.qNetwork_model, self.normalizer)
+            if self.localBackup and (evaluated is not None or (episode + 1) % 100 == 0 or episode == 2):
+                self._saveCheckpoint(episode + 1)
+                latestCheckpoint = episode + 1
             
             # Upload the lightweight progress data to cloud
             if self.uploadToCloud:
@@ -601,34 +638,28 @@ class DDQN():
                 except Exception as e:
                     print("Could not save actions.pkl. Error:", e)
             
-            # Check stop conditions
-            if self._stopTraining_maxAvgPoint(self.avgReward) or self._stopTraining_maxEpisodes(episode): 
-                # Change the conf.json and  training_details.json files
-                # training_details.json file
-                with open(os.path.join(self.runSavePath, f"training_details.json"), 'w') as f:
-                    cond1 = self._stopTraining_maxAvgPoint(self.avgReward)
-                    cond2 = self._stopTraining_maxEpisodes(episode)
-                    stopReason = "maxAvgPoint" if cond1 and not cond2 else "maxEpisodes" if cond2 and not cond1 else  "maxAvgPoint and maxEpisodes" if cond1 and cond2 else None
-                    episodeData.update({"stopReason": stopReason})
-                    json.dump(episodeData, f, indent=2)
-
-                # conf.json file
-                with open(os.path.join(self.runSavePath, f"conf.json"), 'r+') as f:
-                    _conf = json.load(f)
-                    _conf["finished"] = True
-                    f.seek(0)  # Move pointer back to start
-                    f.truncate()  # Clear the file
-                    json.dump(_conf, f, indent=4)
-                
-                # conf.json file
-                with open('conf.json', 'r+') as f:
-                    _conf = json.load(f)
-                    _conf["finished"] = True
-                    f.seek(0)  # Move pointer back to start
-                    f.truncate()  # Clear the file
-                    json.dump(_conf, f, indent=4)
-
+            if self._finishIfLimitReached(episode + 1):
                 return True
+
+    def _saveCheckpoint(self, completed_episodes):
+        backUpData = {
+            "episode": completed_episodes - 1,  # Preserve the legacy zero-based field.
+            "completedEpisodes": completed_episodes,
+            "qNetwork_state_dict": self.qNetwork_model.state_dict(),
+            "qNetwork_optimizer_state_dict": self.optimizer_main.state_dict(),
+            "targetQNetwork_state_dict": self.targetQNetwork_model.state_dict(),
+            "targetQNetwork_optimizer_state_dict": self.optimizer_target.state_dict(),
+            "hyperparameters": {
+                "ebsilon": self.ebsilon, "eDecay": self.eDecay,
+                "NUM_ENVS": self.NUM_ENVS, "overallTimestep": self.overallTimestep,
+            },
+            "elapsedTime": int(time.time() - self._trainingStartTime),
+            "train_history": self.lstHistory,
+            "experiences": self.mem.exportExperience(),
+            "evaluation_state": self.evaluation.state_dict(),
+            "normalizer_state": self.normalizer.state_dict() if hasattr(self.normalizer, "state_dict") else None,
+        }
+        saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
 
     def saveActionsToPickle(self, savePath):
         """

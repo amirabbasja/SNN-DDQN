@@ -48,8 +48,9 @@ def registerEnv(**kwargs):
     try:
         register(id='myoElbow1D_hill',
             entry_point = __name__ + ':myoElbow1D_hill', # where to find the new Environment Class  ,
-            max_episode_steps=100,
+            max_episode_steps=kwargs.get("maxStepNumber", 1000),
             kwargs={
+                "maxStepNumber": kwargs.get("maxStepNumber", 1000),
                 "model_path": _resolved_model_path(), # where the xml file of the environment is located
                 "target_jnt_range": {
                     "r_elbow_flex": (kwargs["target"], kwargs["target"]),
@@ -182,26 +183,44 @@ class myoElbow1D_hill(PoseEnvV0):
         Builds the policy observation from state errors and stored activation commands.
 
         Args:
-            obs (np.ndarray): State or parent observation, starting with angle and velocity.
+            obs (np.ndarray): Physical state [angle in rad, velocity in rad/s].
 
         Returns:
             np.ndarray: Float32 array of shape (2 + nActiveTendons,): angle error,
                 velocity error, then activations in the configured activeTendons order.
         """
-        self.state = np.asarray(obs[0:2], dtype=np.float32)
         return np.concatenate((
-            self.targetArray - self.state,
+            self.targetArray - np.asarray(obs[0:2]),
             self.allTendonActivations[self.activeTendonIDXs],
         )).astype(np.float32)
 
+    def _physical_info(self):
+        return {
+            "angleRad": float(self.state[0]),
+            "angularVelocityRadPerSec": float(self.state[1]),
+            "targetAngleRad": float(self.target),
+            "elapsedTimeSeconds": float(self.sim.data.time - self._episodeStartTime),
+            "isWon": self._terminationReason == "success",
+            "terminationReason": self._terminationReason,
+        }
+
     def reset(self, initState = None, seed = None, options = None):
-        obs, info = super().reset()
+        if initState is None and options is not None:
+            initState = options.get("initState")
+        activation = float((options or {}).get("initialMuscleActivation", 0.0))
+        if not np.isfinite(activation) or not 0 <= activation <= 1:
+            raise ValueError("initialMuscleActivation must be between 0 and 1")
+        if seed is not None:
+            self.seed(seed)
+        super().reset(seed=seed)
         rng = np.random.default_rng(seed=seed)
 
         if initState is not None:
             # Use a pre-defined starting point.
             # Physical state is [angle, velocity]; activations are reset separately.
-            self.state = np.asarray(initState, dtype=np.float32)
+            self.state = np.array(initState, dtype=float, copy=True)
+            if self.state.shape != (2,) or not np.isfinite(self.state).all():
+                raise ValueError("initState must contain a finite angle and velocity")
         else:
             # Reset to a random state
             # self.state = np.array([rng.uniform(0, self.envParams["thetaMax"]), rng.uniform(-self.envParams["omegaMax"], self.envParams["omegaMax"])], dtype=np.float32)
@@ -217,13 +236,21 @@ class myoElbow1D_hill(PoseEnvV0):
         # Restart the step number
         self._stepNum = 0
         self._stepsInRange = 0
+        self._terminationReason = None
+        self._episodeStartTime = float(self.sim.data.time)
         self._episode_reward = 0
         self.envSave = None
 
         # Restart muscle params
-        self.bicepsActivation = 0
-        self.tricepsActivation = 0
+        self.bicepsActivation = activation
+        self.tricepsActivation = activation
         self.allTendonActivations.fill(0)
+        self.allTendonActivations[self.activeTendonIDXs] = activation
+        self.sim.data.act[:] = self.allTendonActivations
+        self.sim.data.ctrl[:] = self.allTendonActivations
+        self.sim.forward()
+        self.robot.sync_sims(self.sim, self.sim_obsd)
+        self.robot._sensor_cache_refresh()
 
         # Start from the initial state's potential so no movement earns no shaping reward.
         self.prevShapingReward = self.__shapingReward()
@@ -265,7 +292,7 @@ class myoElbow1D_hill(PoseEnvV0):
         if 200 < len(self.episodeEndHistory): 
             self.episodeEndHistory.pop(0)
         
-        return self._relative_observation(self.state), {}
+        return self._relative_observation(self.state), self._physical_info()
 
     def step(self, action):
         """
@@ -306,6 +333,8 @@ class myoElbow1D_hill(PoseEnvV0):
             _action = self.allTendonActivations.copy()
             
             obs, reward, terminated, truncated, _ = super().step(_action)
+            # Parent observations scale velocity by dt; rewards need current rad/s.
+            self.state = np.array([self.sim.data.qpos[0], self.sim.data.qvel[0]])
             self._stepNum += 1
             
             reward, terminated, truncated, won, lstRewards = self.__calcRewards()
@@ -328,8 +357,9 @@ class myoElbow1D_hill(PoseEnvV0):
                 "isWon": won
                 } # DEBUG
             self.action_history[action] = self.action_history[action] + 1  # DEBUG
-            
-            return self._relative_observation(obs), reward, terminated, truncated, info
+            info.update(self._physical_info())
+
+            return self._relative_observation(self.state), reward, terminated, truncated, info
         else:
             return super().step(np.array([0, 0, 0, 0, 0, 0]))
 
@@ -389,6 +419,7 @@ class myoElbow1D_hill(PoseEnvV0):
         terminated = False
         truncated = False
         won = False
+        self._terminationReason = None
 
         # Suitability conditions
         cond1 = (self.suitableThetaRange[0] <= self.state[0] <= self.suitableThetaRange[1]) or np.isclose(self.suitableThetaRange[0], self.state[0]) or np.isclose(self.suitableThetaRange[1], self.state[0])
@@ -406,7 +437,7 @@ class myoElbow1D_hill(PoseEnvV0):
             # print("IN RANGE")
             
             # Termination condition: Forearm position and velocity inside the range for 10 timesteps
-            if self.targetStepsInRange < self._stepsInRange:
+            if self._stepsInRange >= self.targetStepsInRange:
                 __successReward = 1
                 terminated = True
                 won = True
@@ -417,12 +448,16 @@ class myoElbow1D_hill(PoseEnvV0):
         # Termination condition: Forearm out of bounds
         if not (self.thetaMin < self.state[0] < self.thetaMax) or np.isclose(self.thetaMin, self.state[0]) or np.isclose(self.thetaMax, self.state[0]):
             __failureReward = -1
+            __successReward = 0
+            won = False
             terminated = True
-
-        # Truncation condition: Surpassing maxStepNumber
-        if self.maxStepNumber <= self._stepNum:
+            self._terminationReason = "joint_limit"
+        elif won:
+            self._terminationReason = "success"
+        elif self.maxStepNumber <= self._stepNum:
             __failureReward = -1
             truncated = True
+            self._terminationReason = "timeout"
 
         # DEBUG
         if __successReward == 1: 

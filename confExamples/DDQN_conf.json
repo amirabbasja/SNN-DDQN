@@ -32,7 +32,8 @@
     "debug": true,
     "stop_condition": {
         "maxEpisodes": 99999999999,
-        "maxAvgPoint": 99999999999
+        "maxAvgPoint": 99999999999,
+        "maxTimesteps": 1000000
     },
     "finished": false
 }
